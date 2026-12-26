@@ -1,15 +1,16 @@
-const mysql = require('mysql2/promise');
+
+const { Pool } = require('pg');
 require('dotenv').config();
 
-const pool = mysql.createPool({
-  host: process.env.MYSQL_HOST || 'localhost',
-  port: Number(process.env.MYSQL_PORT || 3306),
-  user: process.env.MYSQL_USER || 'root',
-  password: process.env.MYSQL_PASSWORD || '',
-  database: process.env.MYSQL_DATABASE || 'krikbuzz_live',
-  waitForConnections: true,
-  connectionLimit: 10,
-  ssl: process.env.MYSQL_SSL === 'true' ? { rejectUnauthorized: true } : undefined
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+});
+
+pool.on('error', (err) => {
+  console.error('Unexpected PostgreSQL error:', err);
 });
 
 module.exports = pool;
