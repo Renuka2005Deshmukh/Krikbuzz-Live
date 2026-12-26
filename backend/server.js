@@ -42,7 +42,7 @@ app.get('/api/health', async (_req, res) => {
     });
 
   } catch (error) {
-    console.error('Database health error:', error);
+    console.error('Database health error:', error.message);
 
     res.status(503).json({
       ok: false,
@@ -58,7 +58,11 @@ function broadcast(payload) {
 
   wss.clients.forEach(client => {
     if (client.readyState === 1) {
-      client.send(msg);
+      try {
+        client.send(msg);
+      } catch (error) {
+        console.error('WebSocket send error:', error.message);
+      }
     }
   });
 }
@@ -77,6 +81,31 @@ app.post('/api/auth/register', async (req, res) => {
       });
     }
 
+    if (
+      typeof username !== 'string' ||
+      typeof email !== 'string' ||
+      typeof password !== 'string'
+    ) {
+      return res.status(400).json({
+        error: 'Invalid input'
+      });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({
+        error: 'Password must contain at least 6 characters'
+      });
+    }
+
+    const cleanUsername = username.trim();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanUsername || !cleanEmail) {
+      return res.status(400).json({
+        error: 'Username and email cannot be empty'
+      });
+    }
+
     const id = crypto.randomUUID();
 
     const hash = await bcrypt.hash(password, 10);
@@ -85,16 +114,19 @@ app.post('/api/auth/register', async (req, res) => {
       `INSERT INTO users
        (id, username, email, password_hash)
        VALUES ($1, $2, $3, $4)`,
-      [id, username, email, hash]
+      [id, cleanUsername, cleanEmail, hash]
     );
 
-    const token = signToken({ id, username });
+    const token = signToken({
+      id,
+      username: cleanUsername
+    });
 
     res.status(201).json({
       token,
       user: {
         id,
-        username,
+        username: cleanUsername,
         total_points: 0
       }
     });
@@ -126,14 +158,19 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    const cleanEmail = String(email).trim().toLowerCase();
+
     const result = await pool.query(
       'SELECT * FROM users WHERE email = $1',
-      [email]
+      [cleanEmail]
     );
 
     const user = result.rows[0];
 
-    if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+    if (
+      !user ||
+      !(await bcrypt.compare(password, user.password_hash))
+    ) {
       return res.status(401).json({
         error: 'Invalid credentials'
       });
@@ -355,7 +392,10 @@ app.post(
     try {
       const { message } = req.body || {};
 
-      if (!message || !message.trim()) {
+      if (
+        typeof message !== 'string' ||
+        !message.trim()
+      ) {
         return res.status(400).json({
           error: 'Empty message'
         });
@@ -421,7 +461,10 @@ app.post('/api/matches/demo/ask', async (req, res) => {
   try {
     const { question } = req.body || {};
 
-    if (!question) {
+    if (
+      typeof question !== 'string' ||
+      !question.trim()
+    ) {
       return res.status(400).json({
         error: 'question required'
       });
@@ -431,6 +474,12 @@ app.post('/api/matches/demo/ask', async (req, res) => {
       "SELECT * FROM matches WHERE id = 'demo'"
     );
 
+    if (!mResult.rows.length) {
+      return res.status(404).json({
+        error: 'Match not found'
+      });
+    }
+
     const bResult = await pool.query(
       `SELECT * FROM balls
        WHERE match_id = 'demo'
@@ -439,7 +488,7 @@ app.post('/api/matches/demo/ask', async (req, res) => {
     );
 
     const answer = await askMatch({
-      question,
+      question: question.trim(),
       match: mResult.rows[0],
       recentBalls: bResult.rows
     });
@@ -474,58 +523,91 @@ async function simulateBall() {
 
   simLock = true;
 
+  let client = null;
+  let transactionStarted = false;
+  let ballPayload = null;
+
   try {
-    const mResult = await pool.query(
-      "SELECT * FROM matches WHERE id = 'demo'"
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    // Lock match row.
+    // This prevents multiple simulator processes
+    // from reading the same sequence number.
+
+    const mResult = await client.query(
+      `SELECT *
+       FROM matches
+       WHERE id = $1
+       FOR UPDATE`,
+      ['demo']
     );
 
     let match = mResult.rows[0];
 
     if (!match) {
-      console.error('Simulator: Demo match not found in database');
-      return;
+      throw new Error('Demo match not found in database');
     }
 
-    // Reset innings
+    // Find the actual latest sequence in balls table.
+    // This also repairs a stale current_seq value.
+
+    const seqResult = await client.query(
+      `SELECT COALESCE(MAX(seq_no), 0) AS max_seq
+       FROM balls
+       WHERE match_id = $1`,
+      ['demo']
+    );
+
+    const databaseMaxSeq = Number(
+      seqResult.rows[0].max_seq || 0
+    );
+
+    const currentSeq = Math.max(
+      Number(match.current_seq || 0),
+      databaseMaxSeq
+    );
+
+    // Reset innings when 10 wickets or 120 balls reached.
 
     const newInnings =
-      match.wickets >= 10 ||
-      match.current_seq % 120 === 0;
-
-    if (newInnings && match.current_seq > 0) {
-      await pool.query(
-        `UPDATE matches
-         SET runs = 0, wickets = 0
-         WHERE id = $1`,
-        ['demo']
+      Number(match.wickets) >= 10 ||
+      (
+        currentSeq > 0 &&
+        currentSeq % 120 === 0
       );
 
-      match = {
-        ...match,
-        runs: 0,
-        wickets: 0
-      };
+    let currentRuns = Number(match.runs || 0);
+    let currentWickets = Number(match.wickets || 0);
+
+    if (newInnings) {
+      currentRuns = 0;
+      currentWickets = 0;
     }
 
-    // Select random outcome
+    // Generate next unique sequence number.
 
-    const pick =
-      outcomes[Math.floor(Math.random() * outcomes.length)];
-
-    const seqNo = Number(match.current_seq) + 1;
+    const seqNo = currentSeq + 1;
 
     const inningsSeq = ((seqNo - 1) % 120) + 1;
 
     const overLabel =
       `${Math.floor((inningsSeq - 1) / 6)}.${((inningsSeq - 1) % 6) + 1}`;
 
+    // Select random outcome.
+
+    const pick =
+      outcomes[Math.floor(Math.random() * outcomes.length)];
+
     const totalRuns =
-      Number(match.runs) + (pick.wicket ? 0 : pick.runs);
+      currentRuns + (pick.wicket ? 0 : pick.runs);
 
     const totalWickets =
-      Number(match.wickets) + (pick.wicket ? 1 : 0);
+      currentWickets + (pick.wicket ? 1 : 0);
 
-    // Generate commentary
+    // Generate commentary.
 
     const commentary = await generateCommentary({
       overLabel,
@@ -535,9 +617,9 @@ async function simulateBall() {
       totalWickets
     });
 
-    // Insert ball
+    // Insert ball.
 
-    await pool.query(
+    await client.query(
       `INSERT INTO balls
        (match_id, seq_no, over_label, runs_scored, is_wicket, commentary)
        VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -551,9 +633,9 @@ async function simulateBall() {
       ]
     );
 
-    // Update match score
+    // Update match score.
 
-    await pool.query(
+    await client.query(
       `UPDATE matches
        SET runs = $1,
            wickets = $2,
@@ -568,13 +650,13 @@ async function simulateBall() {
       ]
     );
 
-    // Resolve predictions
+    // Resolve predictions in the same transaction.
 
     const actual = pick.wicket
       ? 'WICKET'
       : String(pick.runs);
 
-    const pResult = await pool.query(
+    const pResult = await client.query(
       `SELECT id, user_id, predicted_outcome
        FROM predictions
        WHERE match_id = $1
@@ -589,7 +671,7 @@ async function simulateBall() {
           ? (pick.wicket ? 25 : 10)
           : 0;
 
-      await pool.query(
+      await client.query(
         `UPDATE predictions
          SET is_resolved = TRUE,
              points_awarded = $1
@@ -598,7 +680,7 @@ async function simulateBall() {
       );
 
       if (pts > 0) {
-        await pool.query(
+        await client.query(
           `UPDATE users
            SET total_points = total_points + $1
            WHERE id = $2`,
@@ -607,9 +689,14 @@ async function simulateBall() {
       }
     }
 
-    // Broadcast update
+    // Commit all database changes.
 
-    broadcast({
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    // Prepare WebSocket event after successful commit.
+
+    ballPayload = {
       type: 'BALL_UPDATE',
       matchId: 'demo',
       seqNo,
@@ -619,29 +706,43 @@ async function simulateBall() {
       totalRuns,
       totalWickets,
       commentary
-    });
+    };
 
     console.log(
       `Simulator: Ball ${seqNo} added successfully`
     );
 
   } catch (error) {
-    console.error('\n========== SIMULATOR ERROR ==========');
+    if (client && transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Rollback error:', rollbackError.message);
+      }
+    }
 
-    console.error('Full Error:', error);
+    console.error('\n========== SIMULATOR ERROR ==========');
     console.error('Message:', error?.message || error);
     console.error('Error Code:', error?.code || 'N/A');
     console.error('Error Detail:', error?.detail || 'N/A');
-    console.error('Error Stack:', error?.stack || 'N/A');
-
     console.error('======================================\n');
 
   } finally {
+    if (client) {
+      client.release();
+    }
+
     simLock = false;
+  }
+
+  // Broadcast only after successful database commit.
+
+  if (ballPayload) {
+    broadcast(ballPayload);
   }
 }
 
-// Start simulator immediately and then every 3 seconds
+// Start simulator immediately and then every 3 seconds.
 
 simulateBall();
 
